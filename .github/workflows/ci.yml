@@ -197,7 +197,7 @@ jobs:
 
   push-docker-images:
     name: docker-push-${{ matrix.docker_image }}
-    if: ${{ 'push' == 'push' && github.ref_name == 'master' }}
+    if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}   # racecar: restored — pushes images to a registry; must never run from a fork
     needs: build-docker-images
     runs-on: ubuntu-latest
     permissions:
