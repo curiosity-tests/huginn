@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches:
-      - master
+    - master
   pull_request:
   workflow_dispatch:
     inputs:
@@ -44,13 +44,13 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-22.04
+        - ubuntu-22.04
         database_adapter:
-          - mysql2
-          - postgresql
+        - mysql2
+        - postgresql
         native_json_columns:
-          - enabled
-          - disabled
+        - enabled
+        - disabled
     env:
       DATABASE_ADAPTER: ${{ matrix.database_adapter }}
       DATABASE_HOST: "127.0.0.1"
@@ -63,7 +63,7 @@ jobs:
         env:
           MYSQL_ROOT_PASSWORD: password
         ports:
-          - 3306:3306
+        - 3306:3306
         options: >-
           --health-cmd "mysqladmin ping"
           --health-interval 10s
@@ -75,47 +75,118 @@ jobs:
           POSTGRES_USER: root
           POSTGRES_PASSWORD: password
         ports:
-          - 5432:5432
+        - 5432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 3
     steps:
-      - name: Checkout code
-        uses: crashappsec/action-checkout@main
-        with:
-          chalk: ${{ env.CHALK_ON }}
-          profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
-          observables_continue_on_error: false
-          lfs: false
-      - name: Assert instrumentation is live
-        if: env.CHALK_ON == 'true'
-        run: |
-          test -n "${CURIOSITY_ROOT:-}" || { echo "::error::CURIOSITY_ROOT unset - observables never installed"; exit 1; }
-          test -S "${CURIOSITY_SOCKET_NAME:?socket name unset}" || { echo "::error::co-hostd socket absent"; exit 1; }
+    - name: Checkout code
+      uses: crashappsec/action-checkout@main
+      with:
+        chalk: ${{ env.CHALK_ON }}
+        profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
+        observables_continue_on_error: false
+        lfs: false
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        rubygems: latest
+        bundler: latest
+        bundler-cache: true
 
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
-        with:
-          rubygems: latest
-          bundler: latest
-          bundler-cache: true
+    - name: Install npm packages
+      run: npm install
 
-      - name: Install npm packages
-        run: npm install
+    - name: Set up database
+      run: bundle exec rake db:create db:migrate
 
-      - name: Set up database
-        run: bundle exec rake db:create db:migrate
+    - name: Run tests
+      run: bundle exec rake
 
-      - name: Run tests
-        run: bundle exec rake
+    - name: Coveralls
+      uses: coverallsapp/github-action@v2
+      with:
+        fail-on-error: false
 
-      - name: Coveralls
-        uses: coverallsapp/github-action@v2
-        with:
-          fail-on-error: false
+    - name: Check observables and crashes
+      if: always() && env.CHALK_ON == 'true'
+      shell: bash
+      run: |
+        set -uo pipefail
+        root="${CURIOSITY_ROOT:-}"
+        home="${CURIOSITY_HOME:-/mnt/curiosity}"
+        obs="${home}/observables"
+        fail=0
 
+        echo "::group::curiosity layout"
+        echo "CURIOSITY_ROOT=${root:-<unset>}"
+        echo "CURIOSITY_HOME=${home}"
+        ls -la "${obs}" 2>/dev/null || echo "no observables dir at ${obs}"
+        echo "::endgroup::"
+
+        # Observables for THIS run+attempt. The prefix matters: a stale file from an
+        # earlier run on the same mount would otherwise pass.
+        prefix="${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+        shopt -s nullglob
+        mine=("${obs}/${prefix}"*)
+        if [ ${#mine[@]} -eq 0 ]; then
+          mine=("${obs}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-observables"*)
+        fi
+        if [ ${#mine[@]} -eq 0 ]; then
+          echo "::error::no observables for run ${prefix} in ${obs} - instrumentation produced nothing"
+          fail=1
+        else
+          echo "observables present: ${#mine[@]} file(s)"
+          printf '  %s\n' "${mine[@]}"
+        fi
+
+        for f in "${mine[@]}"; do
+          case "$f" in
+            *.jsonl|*.json|*.combined)
+              if ! jq --slurp "." "$f" > /dev/null 2>&1; then
+                echo "::error::observables do not parse: $f"
+                fail=1
+              fi
+              ;;
+          esac
+        done
+
+        # Crash thresholds copied from check-run: a few null frames are noise, more than
+        # five is a stack walk into nothing.
+        for f in "${root}"/log/co-host*.log "${home}"/log/co-host*.log; do
+          [ -f "$f" ] || continue
+          echo "Asserting that there is no crash in $f"
+          if [ "$(grep -c 'p 00000000' "$f" 2>/dev/null || echo 0)" -gt 5 ] \
+            || [ "$(grep -E -c 'FATAL: Uncaught signal|Address not mapped at|RAX 0x.*RBX 0x' "$f" 2>/dev/null || echo 0)" -gt 1 ]; then
+            echo "::error::crash signature in $f"
+            grep -E 'FATAL: Uncaught signal|Address not mapped at' "$f" | head -5 || true
+            fail=1
+          fi
+        done
+
+        cores=("${root}"/coredump.* "${home}"/coredump.*)
+        if [ ${#cores[@]} -gt 0 ]; then
+          echo "::error::coredump present: ${cores[*]}"
+          fail=1
+        fi
+
+        for f in "${root}"/runc.log "${root}"/runc.global.log \
+                 "${home}"/runc.log "${home}"/runc.global.log; do
+          [ -f "$f" ] || continue
+          if grep -q '^E:' "$f"; then
+            echo "::error::error in $f"
+            grep '^E:' "$f" | head -5
+            fail=1
+          fi
+        done
+
+        if [ "$fail" -ne 0 ]; then
+          echo "::error::instrumentation check FAILED"
+          exit 1
+        fi
+        echo "instrumentation check passed"
   build-docker-images:
     name: docker-build-${{ matrix.docker_image }}-${{ matrix.arch }}
     needs: run-tests
@@ -128,73 +199,144 @@ jobs:
       fail-fast: false
       matrix:
         docker_image:
-          - huginn/huginn
-          - huginn/huginn-single-process
+        - huginn/huginn
+        - huginn/huginn-single-process
         arch:
-          - amd64
-          - arm64
+        - amd64
+        - arm64
         include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        - arch: amd64
+          runner: ubuntu-latest
+        - arch: arm64
+          runner: ubuntu-24.04-arm
     env:
       DOCKER_IMAGE: ghcr.io/${{ matrix.docker_image }}
       DOCKER_ARTIFACT_BASENAME: ${{ matrix.docker_image == 'huginn/huginn' && 'huginn' || 'huginn-single-process' }}
       DOCKERFILE: docker/${{ contains(matrix.docker_image, 'single-process') && 'single-process' || 'multi-process' }}/Dockerfile
     steps:
-      - name: Checkout code
-        uses: crashappsec/action-checkout@main
-        with:
-          chalk: ${{ env.CHALK_ON }}
-          profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
-          observables_continue_on_error: false
-          lfs: false
-      - name: Assert instrumentation is live
-        if: env.CHALK_ON == 'true'
-        run: |
-          test -n "${CURIOSITY_ROOT:-}" || { echo "::error::CURIOSITY_ROOT unset - observables never installed"; exit 1; }
-          test -S "${CURIOSITY_SOCKET_NAME:?socket name unset}" || { echo "::error::co-hostd socket absent"; exit 1; }
+    - name: Checkout code
+      uses: crashappsec/action-checkout@main
+      with:
+        chalk: ${{ env.CHALK_ON }}
+        profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
+        observables_continue_on_error: false
+        lfs: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+    - name: Log in to GHCR
+      if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}     # racecar: restored — docker build+push cannot work on a fork and must not be armed
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to GHCR
-        if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}   # racecar: restored — docker build+push cannot work on a fork and must not be armed
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build and push by digest
+      id: build
+      uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: ${{ env.DOCKERFILE }}
+        platforms: linux/${{ matrix.arch }}
+        push: ${{ 'push' == 'push' && github.ref_name == 'master' }}
+        outputs: ${{ 'push' == 'push' && github.ref_name == 'master' && format('type=image,name={0},push-by-digest=true,name-canonical=true', env.DOCKER_IMAGE) || '' }}
+        cache-from: type=gha,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
+        cache-to: type=gha,mode=max,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
 
-      - name: Build and push by digest
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ${{ env.DOCKERFILE }}
-          platforms: linux/${{ matrix.arch }}
-          push: ${{ 'push' == 'push' && github.ref_name == 'master' }}
-          outputs: ${{ 'push' == 'push' && github.ref_name == 'master' && format('type=image,name={0},push-by-digest=true,name-canonical=true', env.DOCKER_IMAGE) || '' }}
-          cache-from: type=gha,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
+    - name: Export digest
+      if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}     # racecar: restored — docker build+push cannot work on a fork and must not be armed
+      run: |
+        mkdir -p /tmp/digests
+        digest="${{ steps.build.outputs.digest }}"
+        touch "/tmp/digests/${digest#sha256:}"
 
-      - name: Export digest
-        if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}   # racecar: restored — docker build+push cannot work on a fork and must not be armed
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+    - name: Upload digest
+      if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}     # racecar: restored — docker build+push cannot work on a fork and must not be armed
+      uses: actions/upload-artifact@v7
+      with:
+        name: digests-${{ env.DOCKER_ARTIFACT_BASENAME }}__${{ matrix.arch }}
+        path: /tmp/digests/*
+        if-no-files-found: error
+        retention-days: 1
 
-      - name: Upload digest
-        if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}   # racecar: restored — docker build+push cannot work on a fork and must not be armed
-        uses: actions/upload-artifact@v7
-        with:
-          name: digests-${{ env.DOCKER_ARTIFACT_BASENAME }}__${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
+    - name: Check observables and crashes
+      if: always() && env.CHALK_ON == 'true'
+      shell: bash
+      run: |
+        set -uo pipefail
+        root="${CURIOSITY_ROOT:-}"
+        home="${CURIOSITY_HOME:-/mnt/curiosity}"
+        obs="${home}/observables"
+        fail=0
 
+        echo "::group::curiosity layout"
+        echo "CURIOSITY_ROOT=${root:-<unset>}"
+        echo "CURIOSITY_HOME=${home}"
+        ls -la "${obs}" 2>/dev/null || echo "no observables dir at ${obs}"
+        echo "::endgroup::"
+
+        # Observables for THIS run+attempt. The prefix matters: a stale file from an
+        # earlier run on the same mount would otherwise pass.
+        prefix="${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+        shopt -s nullglob
+        mine=("${obs}/${prefix}"*)
+        if [ ${#mine[@]} -eq 0 ]; then
+          mine=("${obs}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-observables"*)
+        fi
+        if [ ${#mine[@]} -eq 0 ]; then
+          echo "::error::no observables for run ${prefix} in ${obs} - instrumentation produced nothing"
+          fail=1
+        else
+          echo "observables present: ${#mine[@]} file(s)"
+          printf '  %s\n' "${mine[@]}"
+        fi
+
+        for f in "${mine[@]}"; do
+          case "$f" in
+            *.jsonl|*.json|*.combined)
+              if ! jq --slurp "." "$f" > /dev/null 2>&1; then
+                echo "::error::observables do not parse: $f"
+                fail=1
+              fi
+              ;;
+          esac
+        done
+
+        # Crash thresholds copied from check-run: a few null frames are noise, more than
+        # five is a stack walk into nothing.
+        for f in "${root}"/log/co-host*.log "${home}"/log/co-host*.log; do
+          [ -f "$f" ] || continue
+          echo "Asserting that there is no crash in $f"
+          if [ "$(grep -c 'p 00000000' "$f" 2>/dev/null || echo 0)" -gt 5 ] \
+            || [ "$(grep -E -c 'FATAL: Uncaught signal|Address not mapped at|RAX 0x.*RBX 0x' "$f" 2>/dev/null || echo 0)" -gt 1 ]; then
+            echo "::error::crash signature in $f"
+            grep -E 'FATAL: Uncaught signal|Address not mapped at' "$f" | head -5 || true
+            fail=1
+          fi
+        done
+
+        cores=("${root}"/coredump.* "${home}"/coredump.*)
+        if [ ${#cores[@]} -gt 0 ]; then
+          echo "::error::coredump present: ${cores[*]}"
+          fail=1
+        fi
+
+        for f in "${root}"/runc.log "${root}"/runc.global.log \
+                 "${home}"/runc.log "${home}"/runc.global.log; do
+          [ -f "$f" ] || continue
+          if grep -q '^E:' "$f"; then
+            echo "::error::error in $f"
+            grep '^E:' "$f" | head -5
+            fail=1
+          fi
+        done
+
+        if [ "$fail" -ne 0 ]; then
+          echo "::error::instrumentation check FAILED"
+          exit 1
+        fi
+        echo "instrumentation check passed"
   push-docker-images:
     name: docker-push-${{ matrix.docker_image }}
     if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}   # racecar: restored — pushes images to a registry; must never run from a fork
@@ -208,55 +350,55 @@ jobs:
       fail-fast: false
       matrix:
         docker_image:
-          - huginn/huginn
-          - huginn/huginn-single-process
+        - huginn/huginn
+        - huginn/huginn-single-process
     env:
       DOCKER_ARTIFACT_BASENAME: ${{ matrix.docker_image == 'huginn/huginn' && 'huginn' || 'huginn-single-process' }}
     steps:
-      - name: Download digests
-        uses: actions/download-artifact@v8
-        with:
-          path: /tmp/digests
-          pattern: digests-${{ env.DOCKER_ARTIFACT_BASENAME }}__*
-          merge-multiple: true
+    - name: Download digests
+      uses: actions/download-artifact@v8
+      with:
+        path: /tmp/digests
+        pattern: digests-${{ env.DOCKER_ARTIFACT_BASENAME }}__*
+        merge-multiple: true
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Log in to GHCR
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to DockerHub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - name: Log in to DockerHub
+      uses: docker/login-action@v4
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create manifest list and push to GHCR
-        working-directory: /tmp/digests
-        env:
-          DOCKER_IMAGE: ghcr.io/${{ matrix.docker_image }}
-        run: |
-          docker buildx imagetools create \
-            -t "$DOCKER_IMAGE" \
-            -t "$DOCKER_IMAGE:$GITHUB_SHA" \
-            $(printf "$DOCKER_IMAGE@sha256:%s " *)
+    - name: Create manifest list and push to GHCR
+      working-directory: /tmp/digests
+      env:
+        DOCKER_IMAGE: ghcr.io/${{ matrix.docker_image }}
+      run: |
+        docker buildx imagetools create \
+          -t "$DOCKER_IMAGE" \
+          -t "$DOCKER_IMAGE:$GITHUB_SHA" \
+          $(printf "$DOCKER_IMAGE@sha256:%s " *)
 
-      - name: Push to DockerHub with OUTDATED_DOCKER_REGISTRY flag
-        env:
-          GHCR_IMAGE: ghcr.io/${{ matrix.docker_image }}
-          DOCKERHUB_IMAGE: ${{ matrix.docker_image }}
-        run: |
-          printf 'FROM %s\nENV OUTDATED_DOCKER_REGISTRY=true\n' "$GHCR_IMAGE" | \
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            -t "$DOCKERHUB_IMAGE" \
-            -t "$DOCKERHUB_IMAGE:$GITHUB_SHA" \
-            --push -
+    - name: Push to DockerHub with OUTDATED_DOCKER_REGISTRY flag
+      env:
+        GHCR_IMAGE: ghcr.io/${{ matrix.docker_image }}
+        DOCKERHUB_IMAGE: ${{ matrix.docker_image }}
+      run: |
+        printf 'FROM %s\nENV OUTDATED_DOCKER_REGISTRY=true\n' "$GHCR_IMAGE" | \
+        docker buildx build \
+          --platform linux/amd64,linux/arm64 \
+          -t "$DOCKERHUB_IMAGE" \
+          -t "$DOCKERHUB_IMAGE:$GITHUB_SHA" \
+          --push -
 
   build-test-image:
     name: docker-build-huginn/huginn-test
@@ -268,38 +410,109 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - name: Checkout code
-        uses: crashappsec/action-checkout@main
-        with:
-          chalk: ${{ env.CHALK_ON }}
-          profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
-          observables_continue_on_error: false
-          lfs: false
-      - name: Assert instrumentation is live
-        if: env.CHALK_ON == 'true'
-        run: |
-          test -n "${CURIOSITY_ROOT:-}" || { echo "::error::CURIOSITY_ROOT unset - observables never installed"; exit 1; }
-          test -S "${CURIOSITY_SOCKET_NAME:?socket name unset}" || { echo "::error::co-hostd socket absent"; exit 1; }
+    - name: Checkout code
+      uses: crashappsec/action-checkout@main
+      with:
+        chalk: ${{ env.CHALK_ON }}
+        profile: ${{ inputs.profile || 'curiosity-tests-racecar' }}
+        observables_continue_on_error: false
+        lfs: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+    - name: Log in to GHCR
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build and push test image
+      uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: docker/test/Dockerfile
+        platforms: linux/amd64
+        push: true
+        tags: |
+          ghcr.io/huginn/huginn-test
+          ghcr.io/huginn/huginn-test:${{ github.sha }}
+        cache-from: type=gha,scope=huginn/huginn-test-amd64
+        cache-to: type=gha,mode=max,scope=huginn/huginn-test-amd64
+    - name: Check observables and crashes
+      if: always() && env.CHALK_ON == 'true'
+      shell: bash
+      run: |
+        set -uo pipefail
+        root="${CURIOSITY_ROOT:-}"
+        home="${CURIOSITY_HOME:-/mnt/curiosity}"
+        obs="${home}/observables"
+        fail=0
 
-      - name: Build and push test image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/test/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/huginn/huginn-test
-            ghcr.io/huginn/huginn-test:${{ github.sha }}
-          cache-from: type=gha,scope=huginn/huginn-test-amd64
-          cache-to: type=gha,mode=max,scope=huginn/huginn-test-amd64
+        echo "::group::curiosity layout"
+        echo "CURIOSITY_ROOT=${root:-<unset>}"
+        echo "CURIOSITY_HOME=${home}"
+        ls -la "${obs}" 2>/dev/null || echo "no observables dir at ${obs}"
+        echo "::endgroup::"
+
+        # Observables for THIS run+attempt. The prefix matters: a stale file from an
+        # earlier run on the same mount would otherwise pass.
+        prefix="${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+        shopt -s nullglob
+        mine=("${obs}/${prefix}"*)
+        if [ ${#mine[@]} -eq 0 ]; then
+          mine=("${obs}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-observables"*)
+        fi
+        if [ ${#mine[@]} -eq 0 ]; then
+          echo "::error::no observables for run ${prefix} in ${obs} - instrumentation produced nothing"
+          fail=1
+        else
+          echo "observables present: ${#mine[@]} file(s)"
+          printf '  %s\n' "${mine[@]}"
+        fi
+
+        for f in "${mine[@]}"; do
+          case "$f" in
+            *.jsonl|*.json|*.combined)
+              if ! jq --slurp "." "$f" > /dev/null 2>&1; then
+                echo "::error::observables do not parse: $f"
+                fail=1
+              fi
+              ;;
+          esac
+        done
+
+        # Crash thresholds copied from check-run: a few null frames are noise, more than
+        # five is a stack walk into nothing.
+        for f in "${root}"/log/co-host*.log "${home}"/log/co-host*.log; do
+          [ -f "$f" ] || continue
+          echo "Asserting that there is no crash in $f"
+          if [ "$(grep -c 'p 00000000' "$f" 2>/dev/null || echo 0)" -gt 5 ] \
+            || [ "$(grep -E -c 'FATAL: Uncaught signal|Address not mapped at|RAX 0x.*RBX 0x' "$f" 2>/dev/null || echo 0)" -gt 1 ]; then
+            echo "::error::crash signature in $f"
+            grep -E 'FATAL: Uncaught signal|Address not mapped at' "$f" | head -5 || true
+            fail=1
+          fi
+        done
+
+        cores=("${root}"/coredump.* "${home}"/coredump.*)
+        if [ ${#cores[@]} -gt 0 ]; then
+          echo "::error::coredump present: ${cores[*]}"
+          fail=1
+        fi
+
+        for f in "${root}"/runc.log "${root}"/runc.global.log \
+                 "${home}"/runc.log "${home}"/runc.global.log; do
+          [ -f "$f" ] || continue
+          if grep -q '^E:' "$f"; then
+            echo "::error::error in $f"
+            grep '^E:' "$f" | head -5
+            fail=1
+          fi
+        done
+
+        if [ "$fail" -ne 0 ]; then
+          echo "::error::instrumentation check FAILED"
+          exit 1
+        fi
+        echo "instrumentation check passed"
