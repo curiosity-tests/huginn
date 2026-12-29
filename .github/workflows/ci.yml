@@ -239,8 +239,8 @@ jobs:
         context: .
         file: ${{ env.DOCKERFILE }}
         platforms: linux/${{ matrix.arch }}
-        push: ${{ 'push' == 'push' && github.ref_name == 'master' }}
-        outputs: ${{ 'push' == 'push' && github.ref_name == 'master' && format('type=image,name={0},push-by-digest=true,name-canonical=true', env.DOCKER_IMAGE) || '' }}
+        push: ${{ github.event_name == 'push' && github.ref_name == 'master' }}
+        outputs: ${{ github.event_name == 'push' && github.ref_name == 'master' && format('type=image,name={0},push-by-digest=true,name-canonical=true', env.DOCKER_IMAGE) || '' }}
         cache-from: type=gha,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
         cache-to: type=gha,mode=max,scope=${{ matrix.docker_image }}-${{ matrix.arch }}
 
